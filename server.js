@@ -26,9 +26,9 @@
 */
 
 const config = require('./config');
-const serialport = require('serialport');
-var SerialPort = serialport;
-const Readline = SerialPort.parsers.Readline;
+const { SerialPort } = require('serialport');
+var serialport = SerialPort;    // backward compat alias
+const { ReadlineParser: Readline } = require('@serialport/parser-readline');
 const websockets = require('socket.io');
 const http = require('http');
 const WebSocket = require('ws');
@@ -138,6 +138,31 @@ var app = http.createServer(function (req, res) {
                 res.end(e);
             }).pipe(res);
         }
+    } else if (req.url.indexOf('/fluidnc-proxy/') === 0) {
+        // FluidNC HTTP proxy — avoids CORS when app and controller are on different origins.
+        // Request URL format: /fluidnc-proxy/<host>:<port>/actual/path?query
+        var afterPrefix = req.url.substring('/fluidnc-proxy/'.length);
+        var slashIdx = afterPrefix.indexOf('/');
+        if (slashIdx === -1) {
+            res.writeHead(400, {'Content-Type': 'text/plain'});
+            res.end('Bad proxy URL: missing path after host');
+            return;
+        }
+        var targetHost = afterPrefix.substring(0, slashIdx);
+        var targetPath = afterPrefix.substring(slashIdx);
+        var targetUrl = 'http://' + targetHost + targetPath;
+        console.log('FluidNC proxy: ' + req.method + ' -> ' + targetUrl);
+        var proxyHeaders = {};
+        if (req.headers['content-type']) proxyHeaders['content-type'] = req.headers['content-type'];
+        if (req.headers['accept']) proxyHeaders['accept'] = req.headers['accept'];
+        req.pipe(
+            request({ url: targetUrl, method: req.method, headers: proxyHeaders })
+                .on('error', function(e) {
+                    console.error(chalk.red('ERROR:'), chalk.yellow(' FluidNC proxy error: '), e.message);
+                    res.writeHead(502, {'Content-Type': 'text/plain'});
+                    res.end('Proxy error: ' + e.message);
+                })
+        ).pipe(res);
     } else {
         webServer.serve(req, res, function (err, result) {
             if (err) {
@@ -224,7 +249,7 @@ io.sockets.on('connection', function (appSocket) {
     appSocket.emit('interfaces', supportedInterfaces);
 
     // check available ports
-    serialport.list().then(ports => {
+    SerialPort.list().then(ports => {
         portsList = ports;
         let portPaths= new Array();
         for (var i = 0; i < ports.length; i++) {
@@ -236,7 +261,7 @@ io.sockets.on('connection', function (appSocket) {
     // reckeck ports every 2s
     if (!listPortsLoop) {
         listPortsLoop = setInterval(function () {
-            serialport.list().then(ports => {
+            SerialPort.list().then(ports => {
                 if (JSON.stringify(ports) != JSON.stringify(portsList)) {
                     portsList = ports;
                     io.sockets.emit('ports', portsList);
@@ -255,7 +280,7 @@ io.sockets.on('connection', function (appSocket) {
         if (port) {
             appSocket.emit('connectStatus', 'opened:' + port.path);
             appSocket.emit('activePort', port.path);
-            appSocket.emit('activeBaudRate', port.settings.baudRate);
+            appSocket.emit('activeBaudRate', port.baudRate);
         } else {
             appSocket.emit('connectStatus', 'opened:' + connectedTo);
             appSocket.emit('activeIP', connectedTo);
@@ -278,7 +303,7 @@ io.sockets.on('connection', function (appSocket) {
         writeLog(chalk.yellow('INFO: ') + chalk.blue('FirstLoad called'), 1);
         appSocket.emit('serverConfig', config);
         appSocket.emit('interfaces', supportedInterfaces);
-        serialport.list().then(ports => {
+        SerialPort.list().then(ports => {
             appSocket.emit('ports', ports);
         });
         if (isConnected) {
@@ -286,7 +311,7 @@ io.sockets.on('connection', function (appSocket) {
             switch (connectionType) {
             case 'usb':
                 appSocket.emit('activePort', port.path);
-                appSocket.emit('activeBaudRate', port.settings.baudRate);
+                appSocket.emit('activeBaudRate', port.baudRate);
                 break;
             case 'telnet':
                 appSocket.emit('activeIP', connectedTo);
@@ -318,7 +343,7 @@ io.sockets.on('connection', function (appSocket) {
 
     appSocket.on('getPorts', function () { // Refresh serial port list
         writeLog(chalk.yellow('INFO: ') + chalk.blue('Requesting Ports list '), 1);
-        serialport.list().then(ports => {
+        SerialPort.list().then(ports => {
             appSocket.emit('ports', ports);
         });
     });
@@ -330,7 +355,7 @@ io.sockets.on('connection', function (appSocket) {
             switch (connectionType) {
             case 'usb':
                 appSocket.emit('activePort', port.path);
-                appSocket.emit('activeBaudRate', port.settings.baudRate);
+                appSocket.emit('activeBaudRate', port.baudRate);
                 break;
             case 'telnet':
                 appSocket.emit('activeIP', connectedTo);
@@ -382,7 +407,8 @@ io.sockets.on('connection', function (appSocket) {
             firmware = false;
             switch (connectionType) {
             case 'usb':
-                port = new SerialPort(data[1], {
+                port = new SerialPort({
+                    path: data[1],
                     baudRate: parseInt(data[2].replace('baud',''))
                 });
                 const parser = port.pipe(new Readline({ delimiter: '\n' }))
@@ -391,7 +417,7 @@ io.sockets.on('connection', function (appSocket) {
 
                 // Serial port events -----------------------------------------------
                 port.on('open', function () {
-                    io.sockets.emit('activePort', {port: port.path, baudrate: port.settings.baudRate});
+                    io.sockets.emit('activePort', {port: port.path, baudrate: port.baudRate});
                     io.sockets.emit('connectStatus', 'opened:' + port.path);
                     if (reset) {
                         port.write(String.fromCharCode(0x18)); // ctrl-x (reset firmware)
@@ -439,7 +465,7 @@ io.sockets.on('connection', function (appSocket) {
                     }
                     //machineSend("M115\n");    // Lets check if its Marlin?
 
-                    writeLog(chalk.yellow('INFO: ') + 'Connected to ' + port.path + ' at ' + port.settings.baudRate, 1);
+                    writeLog(chalk.yellow('INFO: ') + 'Connected to ' + port.path + ' at ' + port.baudRate, 1);
                     isConnected = true;
                     connectedTo = port.path;
 
